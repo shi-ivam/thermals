@@ -1,0 +1,1019 @@
+#!/usr/bin/python3
+"""
+thermals - Modern, Real-time Laptop Thermal & Hardware Monitor
+Supports AMD/Intel CPUs, NVIDIA & integrated GPUs, NVMe storage, fans, power,
+and top heat-generating processes.
+"""
+
+import sys
+import os
+import glob
+import time
+import signal
+import shutil
+import argparse
+import datetime
+import subprocess
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Any, Tuple
+
+# Fallback-safe imports
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+try:
+    from rich.console import Console
+    from rich.table import Table
+    from rich.panel import Panel
+    from rich.columns import Columns
+    from rich.text import Text
+    from rich.live import Live
+    from rich import box
+    RICH_AVAILABLE = True
+except ImportError:
+    RICH_AVAILABLE = False
+
+
+# ==============================================================================
+# Terminal & Console Utilities
+# ==============================================================================
+
+class TerminalControl:
+    """Manages terminal raw/cbreak modes and clean cursor restoration."""
+    def __init__(self):
+        self.is_tty = sys.stdin.isatty()
+        self.old_settings = None
+
+    def enter_cbreak(self):
+        if not self.is_tty:
+            return
+        try:
+            import termios
+            import tty
+            self.old_settings = termios.tcgetattr(sys.stdin.fileno())
+            tty.setcbreak(sys.stdin.fileno())
+        except Exception:
+            pass
+
+    def restore(self):
+        if not self.is_tty or self.old_settings is None:
+            return
+        try:
+            import termios
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.old_settings)
+        except Exception:
+            pass
+        # Ensure cursor is visible
+        sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
+
+    def check_key(self) -> Optional[str]:
+        """Non-blocking single character read."""
+        if not self.is_tty:
+            return None
+        try:
+            import select
+            rlist, _, _ = select.select([sys.stdin], [], [], 0.0)
+            if rlist:
+                return sys.stdin.read(1)
+        except Exception:
+            pass
+        return None
+
+
+# ==============================================================================
+# Hardware Telemetry Collectors
+# ==============================================================================
+
+def read_file_safe(path: str, default: str = "") -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read().strip()
+    except Exception:
+        return default
+
+
+def get_laptop_model() -> str:
+    vendor = read_file_safe("/sys/class/dmi/id/sys_vendor")
+    product = read_file_safe("/sys/class/dmi/id/product_version")
+    if not product or product in ("None", "Default string"):
+        product = read_file_safe("/sys/class/dmi/id/product_name")
+    if vendor and product:
+        return f"{vendor} {product}".strip()
+    return product or vendor or "Linux Laptop"
+
+
+def get_uptime_str() -> str:
+    try:
+        with open("/proc/uptime", "r") as f:
+            sec = int(float(f.readline().split()[0]))
+            hours, rem = divmod(sec, 3600)
+            minutes, _ = divmod(rem, 60)
+            if hours > 24:
+                days, hours = divmod(hours, 24)
+                return f"{days}d {hours}h {minutes}m"
+            return f"{hours}h {minutes}m"
+    except Exception:
+        return "N/A"
+
+
+class TopProcTracker:
+    """Tracks processes consuming the most CPU between refresh intervals."""
+    def __init__(self):
+        self.procs: Dict[int, Any] = {}
+        if psutil:
+            self._update_proc_cache()
+
+    def _update_proc_cache(self):
+        if not psutil:
+            return
+        current_pids = set(psutil.pids())
+        for pid in list(self.procs.keys()):
+            if pid not in current_pids:
+                del self.procs[pid]
+        for pid in current_pids:
+            if pid not in self.procs:
+                try:
+                    p = psutil.Process(pid)
+                    p.cpu_percent()  # initialize baseline
+                    self.procs[pid] = p
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+
+    def get_top(self, limit: int = 5) -> List[Dict[str, Any]]:
+        if not psutil:
+            return []
+        self._update_proc_cache()
+        results = []
+        for pid, p in list(self.procs.items()):
+            try:
+                cpu = p.cpu_percent()
+                if cpu > 0.5:
+                    mem = p.memory_percent()
+                    name = p.name()
+                    results.append({"pid": pid, "name": name, "cpu": cpu, "mem": mem})
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                if pid in self.procs:
+                    del self.procs[pid]
+        results.sort(key=lambda x: x["cpu"], reverse=True)
+        return results[:limit]
+
+
+class HardwareCollector:
+    """Discovers and polls CPU, GPUs, NVMe drives, fans, and power sources."""
+    def __init__(self):
+        self.device_model = get_laptop_model()
+        self.cpu_model = self._detect_cpu_model()
+        self.has_nvidia_smi = shutil.which("nvidia-smi") is not None
+        self.cached_nvidia_name = self._detect_nvidia_name()
+        self.last_proc_sample = time.time()
+        self.proc_tracker = TopProcTracker()
+
+    def _detect_cpu_model(self) -> str:
+        try:
+            with open("/proc/cpuinfo", "r") as f:
+                for line in f:
+                    if "model name" in line:
+                        return line.split(":", 1)[1].strip()
+        except Exception:
+            pass
+        return "CPU"
+
+    def _detect_nvidia_name(self) -> Optional[str]:
+        try:
+            res = subprocess.run(["lspci"], capture_output=True, text=True, timeout=1.0)
+            for line in res.stdout.splitlines():
+                if "nvidia" in line.lower() and ("vga" in line.lower() or "3d" in line.lower()):
+                    if "[" in line and "]" in line:
+                        return line.split("[")[1].split("]")[0].strip()
+                    return line.split(":", 2)[-1].strip()
+        except Exception:
+            pass
+        return None
+
+    def get_cpu_telemetry(self) -> Dict[str, Any]:
+        package_temp = None
+        all_temps = {}
+        # 1. Scan hwmon for CPU sensors (k10temp, coretemp, zenpower, acpitz)
+        for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            chip = read_file_safe(os.path.join(h, "name"))
+            if chip in ("k10temp", "coretemp", "zenpower", "cpu_thermal", "acpitz"):
+                for f in sorted(os.listdir(h)):
+                    if f.startswith("temp") and f.endswith("_input"):
+                        prefix = f.split("_")[0]
+                        label = read_file_safe(os.path.join(h, f"{prefix}_label"), prefix)
+                        val_str = read_file_safe(os.path.join(h, f))
+                        if val_str.isdigit() or (val_str.startswith("-") and val_str[1:].isdigit()):
+                            val = float(val_str) / 1000.0
+                            key = f"{chip} {label}"
+                            all_temps[key] = val
+                            if package_temp is None and any(k in label.lower() for k in ("tctl", "tdie", "package")):
+                                package_temp = val
+
+        # Fallback to acpitz if package_temp still not found
+        if package_temp is None and "acpitz temp1" in all_temps:
+            package_temp = all_temps["acpitz temp1"]
+        elif package_temp is None and all_temps:
+            package_temp = max(all_temps.values())
+
+        # Check psutil if still None
+        if package_temp is None and psutil:
+            try:
+                st = psutil.sensors_temperatures()
+                for key in ("k10temp", "coretemp", "cpu_thermal", "acpitz"):
+                    if key in st and st[key]:
+                        package_temp = st[key][0].current
+                        break
+            except Exception:
+                pass
+
+        # CPU Usage & Frequency
+        cores_usage = []
+        cores_freq = []
+        total_usage = 0.0
+        avg_freq = 0.0
+
+        if psutil:
+            try:
+                cores_usage = psutil.cpu_percent(interval=None, percpu=True)
+                total_usage = sum(cores_usage) / len(cores_usage) if cores_usage else 0.0
+            except Exception:
+                cores_usage = []
+
+            try:
+                freqs = psutil.cpu_freq(percpu=True)
+                if freqs:
+                    cores_freq = [f.current for f in freqs]
+                    avg_freq = sum(cores_freq) / len(cores_freq)
+            except Exception:
+                cores_freq = []
+
+        # Read scaling governor
+        gov = read_file_safe("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "N/A")
+
+        # Check thermal throttling in cooling devices
+        throttling = False
+        for cd in glob.glob("/sys/class/thermal/cooling_device*"):
+            t = read_file_safe(os.path.join(cd, "type"))
+            c = read_file_safe(os.path.join(cd, "cur_state"))
+            if t == "Processor" and c.isdigit() and int(c) > 0:
+                throttling = True
+                break
+
+        return {
+            "model": self.cpu_model,
+            "package_temp": package_temp,
+            "temperatures": all_temps,
+            "total_usage": total_usage,
+            "cores_usage": cores_usage,
+            "avg_freq": avg_freq,
+            "cores_freq": cores_freq,
+            "governor": gov,
+            "throttling": throttling,
+        }
+
+    def get_nvidia_telemetry(self) -> Optional[Dict[str, Any]]:
+        if not self.has_nvidia_smi and not self.cached_nvidia_name:
+            return None
+        try:
+            cmd = [
+                "nvidia-smi",
+                "--query-gpu=name,temperature.gpu,utilization.gpu,power.draw,fan.speed,memory.used,memory.total,clocks_throttle_reasons.sw_thermal_slowdown,clocks_throttle_reasons.hw_thermal_slowdown",
+                "--format=csv,noheader,nounits"
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.0)
+            if res.returncode == 0 and res.stdout.strip():
+                parts = [p.strip() for p in res.stdout.strip().split(",")]
+                if len(parts) >= 7:
+                    def safe_f(v):
+                        try:
+                            return float(v)
+                        except Exception:
+                            return None
+                    sw_slow = parts[7] if len(parts) > 7 else "Not Active"
+                    hw_slow = parts[8] if len(parts) > 8 else "Not Active"
+                    throttling = (sw_slow == "Active" or hw_slow == "Active")
+                    power_val = safe_f(parts[3]) or 0.0
+                    if power_val > 250.0:  # Guard against occasional driver unsigned underflow
+                        power_val = 0.0
+                    return {
+                        "name": parts[0],
+                        "temp": safe_f(parts[1]),
+                        "util": safe_f(parts[2]) or 0.0,
+                        "power": power_val,
+                        "fan": safe_f(parts[4]),
+                        "mem_used": safe_f(parts[5]) or 0.0,
+                        "mem_total": safe_f(parts[6]) or 0.0,
+                        "throttling": throttling,
+                        "state": "active",
+                    }
+        except Exception:
+            pass
+
+        if self.cached_nvidia_name:
+            return {
+                "name": self.cached_nvidia_name,
+                "temp": None,
+                "util": 0.0,
+                "power": 0.0,
+                "fan": None,
+                "mem_used": 0.0,
+                "mem_total": 0.0,
+                "throttling": False,
+                "state": "sleeping",
+            }
+        return None
+
+    def get_amdgpu_telemetry(self) -> Optional[Dict[str, Any]]:
+        for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            chip = read_file_safe(os.path.join(h, "name"))
+            if chip == "amdgpu":
+                temp = None
+                power = None
+                clock = None
+                t_str = read_file_safe(os.path.join(h, "temp1_input"))
+                if t_str.isdigit():
+                    temp = float(t_str) / 1000.0
+
+                p_str = read_file_safe(os.path.join(h, "power1_input")) or read_file_safe(os.path.join(h, "power1_average"))
+                if p_str.isdigit():
+                    power = float(p_str) / 1_000_000.0
+
+                f_str = read_file_safe(os.path.join(h, "freq1_input"))
+                if f_str.isdigit():
+                    clock = float(f_str) / 1_000_000.0
+
+                return {
+                    "name": "AMD Radeon Graphics (iGPU)",
+                    "temp": temp,
+                    "power": power,
+                    "clock": clock,
+                }
+        return None
+
+    def get_storage_telemetry(self) -> List[Dict[str, Any]]:
+        drives = []
+        for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            name = read_file_safe(os.path.join(h, "name"))
+            if "nvme" in name or "drivetemp" in name:
+                dev_path = os.path.realpath(os.path.join(h, "device"))
+                model = ""
+                for candidate in [
+                    os.path.join(dev_path, "model"),
+                    os.path.join(dev_path, "device", "model"),
+                    os.path.join(h, "device", "model")
+                ]:
+                    if os.path.exists(candidate):
+                        model = read_file_safe(candidate)
+                        if model:
+                            break
+                if not model:
+                    model = os.path.basename(dev_path) or name
+
+                temps = {}
+                for f in sorted(os.listdir(h)):
+                    if f.startswith("temp") and f.endswith("_input"):
+                        prefix = f.split("_")[0]
+                        label = read_file_safe(os.path.join(h, f"{prefix}_label"), prefix)
+                        crit_str = read_file_safe(os.path.join(h, f"{prefix}_crit"))
+                        crit = float(crit_str) / 1000.0 if crit_str.isdigit() else None
+                        t_str = read_file_safe(os.path.join(h, f))
+                        if t_str.isdigit():
+                            temps[label] = {
+                                "temp": float(t_str) / 1000.0,
+                                "crit": crit
+                            }
+                if temps:
+                    drives.append({"model": model, "name": name, "temps": temps})
+        return drives
+
+    def get_fan_telemetry(self) -> List[Dict[str, Any]]:
+        fans = []
+        for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            chip = read_file_safe(os.path.join(h, "name"), "hwmon")
+            for f in sorted(os.listdir(h)):
+                if f.startswith("fan") and f.endswith("_input"):
+                    prefix = f.split("_")[0]
+                    label = read_file_safe(os.path.join(h, f"{prefix}_label"), prefix)
+                    rpm_str = read_file_safe(os.path.join(h, f))
+                    if rpm_str.isdigit():
+                        fans.append({"chip": chip, "label": label, "rpm": int(rpm_str)})
+        return fans
+
+    def get_battery_telemetry(self) -> Optional[Dict[str, Any]]:
+        bats = sorted(glob.glob("/sys/class/power_supply/BAT*"))
+        if not bats:
+            return None
+        bat = bats[0]
+        status = read_file_safe(os.path.join(bat, "status"), "Unknown")
+        cap_str = read_file_safe(os.path.join(bat, "capacity"), "0")
+        capacity = float(cap_str) if cap_str.isdigit() else 0.0
+
+        p_str = read_file_safe(os.path.join(bat, "power_now"))
+        c_str = read_file_safe(os.path.join(bat, "current_now"))
+        v_str = read_file_safe(os.path.join(bat, "voltage_now"))
+        watts = 0.0
+        if p_str.isdigit():
+            watts = float(p_str) / 1_000_000.0
+        elif c_str.isdigit() and v_str.isdigit():
+            watts = (float(c_str) * float(v_str)) / 1_000_000_000_000.0
+
+        cycles = read_file_safe(os.path.join(bat, "cycle_count"), "N/A")
+
+        ac_online = False
+        for ac in glob.glob("/sys/class/power_supply/AC*") + glob.glob("/sys/class/power_supply/ADP*"):
+            if read_file_safe(os.path.join(ac, "online")) == "1":
+                ac_online = True
+                break
+
+        return {
+            "name": os.path.basename(bat),
+            "status": status,
+            "capacity": capacity,
+            "watts": watts,
+            "cycles": cycles,
+            "ac_online": ac_online,
+        }
+
+    def collect_all(self) -> Dict[str, Any]:
+        cpu = self.get_cpu_telemetry()
+        nvidia = self.get_nvidia_telemetry()
+        amdgpu = self.get_amdgpu_telemetry()
+        storage = self.get_storage_telemetry()
+        fans = self.get_fan_telemetry()
+        battery = self.get_battery_telemetry()
+        top_procs = self.proc_tracker.get_top(5)
+
+        # Compute peak across CPU, GPU, Storage
+        temps_to_compare = []
+        if cpu["package_temp"] is not None:
+            temps_to_compare.append(cpu["package_temp"])
+        if nvidia and nvidia["temp"] is not None:
+            temps_to_compare.append(nvidia["temp"])
+        if amdgpu and amdgpu["temp"] is not None:
+            temps_to_compare.append(amdgpu["temp"])
+        for d in storage:
+            for t_info in d["temps"].values():
+                if t_info["temp"] is not None:
+                    temps_to_compare.append(t_info["temp"])
+
+        max_temp = max(temps_to_compare) if temps_to_compare else 0.0
+
+        if max_temp >= 85:
+            thermal_state = "CRITICAL"
+        elif max_temp >= 75:
+            thermal_state = "HOT"
+        elif max_temp >= 60:
+            thermal_state = "WARM"
+        else:
+            thermal_state = "NORMAL"
+
+        return {
+            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "device_model": self.device_model,
+            "uptime": get_uptime_str(),
+            "overall_status": thermal_state,
+            "max_temp": max_temp,
+            "cpu": cpu,
+            "nvidia": nvidia,
+            "amdgpu": amdgpu,
+            "storage": storage,
+            "fans": fans,
+            "battery": battery,
+            "top_processes": top_procs,
+        }
+
+
+# ==============================================================================
+# Historical Peak Tracker
+# ==============================================================================
+
+@dataclass
+class ThermalTracker:
+    cpu_min: float = 999.0
+    cpu_max: float = 0.0
+    cpu_sum: float = 0.0
+    cpu_count: int = 0
+
+    nv_min: float = 999.0
+    nv_max: float = 0.0
+    nv_sum: float = 0.0
+    nv_count: int = 0
+
+    start_time: float = field(default_factory=time.time)
+
+    def update(self, cpu_temp: Optional[float], nv_temp: Optional[float]):
+        if cpu_temp is not None:
+            self.cpu_min = min(self.cpu_min, cpu_temp)
+            self.cpu_max = max(self.cpu_max, cpu_temp)
+            self.cpu_sum += cpu_temp
+            self.cpu_count += 1
+        if nv_temp is not None:
+            self.nv_min = min(self.nv_min, nv_temp)
+            self.nv_max = max(self.nv_max, nv_temp)
+            self.nv_sum += nv_temp
+            self.nv_count += 1
+
+    def reset(self):
+        self.cpu_min = 999.0
+        self.cpu_max = 0.0
+        self.cpu_sum = 0.0
+        self.cpu_count = 0
+        self.nv_min = 999.0
+        self.nv_max = 0.0
+        self.nv_sum = 0.0
+        self.nv_count = 0
+        self.start_time = time.time()
+
+
+# ==============================================================================
+# Rich UI Dashboard Formatter
+# ==============================================================================
+
+def get_temp_color(temp: Optional[float]) -> str:
+    if temp is None:
+        return "dim"
+    if temp < 55:
+        return "green"
+    if temp < 72:
+        return "yellow"
+    if temp < 85:
+        return "rgb(255,140,0)"
+    return "bold red"
+
+
+def get_temp_bar(temp: Optional[float], min_val: float = 30.0, max_val: float = 95.0, width: int = 10) -> str:
+    if temp is None:
+        return "—"
+    pct = max(0.0, min(1.0, (temp - min_val) / (max_val - min_val)))
+    filled = int(round(pct * width))
+    bar = "█" * filled + "░" * (width - filled)
+    color = get_temp_color(temp)
+    return f"[{color}]{bar} {temp:5.1f}°C[/]"
+
+
+def get_usage_bar(pct: float, width: int = 8) -> str:
+    clamped = max(0.0, min(100.0, pct))
+    filled = int(round((clamped / 100.0) * width))
+    bar = "█" * filled + "░" * (width - filled)
+    color = "green" if pct < 60 else ("yellow" if pct < 85 else "red")
+    return f"[{color}]{bar}[/] {pct:4.1f}%"
+
+
+def format_status_badge(status: str) -> str:
+    if status == "NORMAL":
+        return "[bold white on dark_green] NORMAL [/]"
+    if status == "WARM":
+        return "[bold black on yellow] WARM [/]"
+    if status == "HOT":
+        return "[bold white on rgb(255,100,0)] HOT [/]"
+    return "[bold white on red] CRITICAL [/]"
+
+
+def build_dashboard(
+    data: Dict[str, Any],
+    tracker: ThermalTracker,
+    paused: bool,
+    interval: float,
+    is_snapshot: bool = False,
+    compact: bool = False,
+) -> Panel:
+    cpu = data["cpu"]
+    nvidia = data["nvidia"]
+    amdgpu = data["amdgpu"]
+    storage = data["storage"]
+    fans = data["fans"]
+    battery = data["battery"]
+    top_procs = data["top_processes"]
+
+    # 1. Header Banner
+    header_text = Text()
+    header_text.append(f"{data['device_model']}", style="bold cyan")
+    header_text.append("  •  Thermal Status: ")
+    if data["overall_status"] == "NORMAL":
+        header_text.append(" NORMAL ", style="bold white on dark_green")
+    elif data["overall_status"] == "WARM":
+        header_text.append(" WARM ", style="bold black on yellow")
+    elif data["overall_status"] == "HOT":
+        header_text.append(" HOT ", style="bold white on rgb(255,100,0)")
+    else:
+        header_text.append(" CRITICAL ", style="bold white on red")
+
+    header_text.append("  •  Peak: ")
+    header_text.append(f"{data['max_temp']:.1f}°C\n", style="bold red" if data['max_temp'] >= 75 else "bold yellow")
+    header_text.append(f"Uptime: {data['uptime']}", style="dim")
+    header_text.append("  •  Mode: ")
+    if is_snapshot:
+        header_text.append("SNAPSHOT", style="bold cyan")
+    elif paused:
+        header_text.append("PAUSED", style="bold yellow")
+    else:
+        header_text.append(f"LIVE ({interval:.1f}s)", style="bold green")
+    header_text.append(f"  •  Updated: {data['timestamp'].split()[1]}", style="dim")
+
+    header_panel = Panel(header_text, box=box.ROUNDED, style="blue")
+
+    # 2. CPU Panel
+    cpu_table = Table(box=box.SIMPLE_HEAVY, show_header=False, expand=True, padding=(0, 1))
+    cpu_table.add_column("Label", style="bold cyan", width=16)
+    cpu_table.add_column("Value", style="white")
+
+    pkg_temp = cpu["package_temp"]
+    if pkg_temp is not None:
+        cpu_avg = (tracker.cpu_sum / tracker.cpu_count) if tracker.cpu_count else pkg_temp
+        stat_line = f"Min: [green]{tracker.cpu_min:.1f}°C[/]  Max: [red]{tracker.cpu_max:.1f}°C[/]  Avg: {cpu_avg:.1f}°C"
+        cpu_table.add_row("Package (Tctl)", f"{get_temp_bar(pkg_temp, width=12)}  ({stat_line})")
+    else:
+        cpu_table.add_row("Package Temp", "N/A")
+
+    for k, v in list(cpu["temperatures"].items())[:2]:
+        if "tctl" not in k.lower():
+            cpu_table.add_row(f"{k}", f"{get_temp_bar(v, width=10)}")
+
+    freq_info = f"Avg Clock: [bold]{cpu['avg_freq']/1000.0:.2f} GHz[/]" if cpu["avg_freq"] > 0 else ""
+    throttle_info = "[bold red]ACTIVE[/]" if cpu["throttling"] else "[green]Inactive[/]"
+    cpu_table.add_row("Load & Governor", f"{get_usage_bar(cpu['total_usage'], width=12)}  •  {freq_info}  •  Gov: [dim]{cpu['governor']}[/]  •  Throttling: {throttle_info}")
+
+    # Compact per-core grid
+    if not compact and cpu["cores_usage"]:
+        core_cells = []
+        for i, u in enumerate(cpu["cores_usage"]):
+            c_color = "green" if u < 60 else ("yellow" if u < 85 else "red")
+            core_cells.append(f"[dim]C{i+1:02d}:[/] [{c_color}]{u:2.0f}%[/]")
+
+        lines = []
+        for i in range(0, len(core_cells), 4):
+            lines.append("   ".join(core_cells[i:i+4]))
+        cpu_table.add_row("Per-Core Usage", "\n".join(lines))
+
+    cpu_panel = Panel(cpu_table, title=f"[bold cyan]CPU: {cpu['model']}[/]", box=box.ROUNDED)
+
+    # 3. GPU Section
+    gpu_table = Table(box=box.SIMPLE_HEAVY, show_header=False, expand=True, padding=(0, 1))
+    gpu_table.add_column("Label", style="bold magenta", width=18)
+    gpu_table.add_column("Value", style="white")
+
+    if nvidia:
+        gpu_table.add_row("NVIDIA dGPU", f"[bold]{nvidia['name']}[/]")
+        if nvidia.get("state") == "sleeping" or nvidia["temp"] is None:
+            gpu_table.add_row("  State", "[dim]Inactive / Power-Saving (D3cold)[/]")
+        else:
+            nv_stat = ""
+            if tracker.nv_count:
+                nv_avg = tracker.nv_sum / tracker.nv_count
+                nv_stat = f" (Min: [green]{tracker.nv_min:.1f}°C[/]  Max: [red]{tracker.nv_max:.1f}°C[/]  Avg: {nv_avg:.1f}°C)"
+            nv_bar = get_temp_bar(nvidia["temp"], width=12)
+            gpu_table.add_row("  Temperature", f"{nv_bar}{nv_stat}")
+            vram_pct = (nvidia["mem_used"] / nvidia["mem_total"] * 100.0) if nvidia["mem_total"] > 0 else 0.0
+            nv_thr = "[bold red]THERMAL SLOWDOWN[/]" if nvidia["throttling"] else "[green]None[/]"
+            gpu_table.add_row(
+                "  Load & Memory",
+                f"Core: {get_usage_bar(nvidia['util'], width=8)}  •  VRAM: {nvidia['mem_used']:.0f}/{nvidia['mem_total']:.0f} MB ({vram_pct:.1f}%)  •  Power: [bold]{nvidia['power']:.1f} W[/]  •  Throttle: {nv_thr}"
+            )
+
+    if amdgpu:
+        igpu_bar = get_temp_bar(amdgpu["temp"], width=12) if amdgpu["temp"] is not None else "N/A"
+        p_str = f"  •  Power: [bold]{amdgpu['power']:.1f} W[/]" if amdgpu["power"] else ""
+        c_str = f"  •  Clock: [dim]{amdgpu['clock']:.0f} MHz[/]" if amdgpu["clock"] else ""
+        gpu_table.add_row("Integrated iGPU", f"[bold]{amdgpu['name']}[/]")
+        gpu_table.add_row("  Edge Temp & Power", f"{igpu_bar}{p_str}{c_str}")
+
+    if not nvidia and not amdgpu:
+        gpu_table.add_row("Status", "[dim]No discrete or integrated GPU sensors detected[/]")
+
+    gpu_panel = Panel(gpu_table, title="[bold magenta]Graphics Processors (GPUs)[/]", box=box.ROUNDED)
+
+    # 4. Storage & Cooling & Power
+    misc_table = Table(box=box.SIMPLE_HEAVY, show_header=False, expand=True, padding=(0, 1))
+    misc_table.add_column("Category", style="bold green", width=16)
+    misc_table.add_column("Details", style="white")
+
+    if storage:
+        for drive in storage:
+            comp = drive["temps"].get("Composite")
+            s1 = drive["temps"].get("Sensor 1")
+            d_parts = []
+            if comp:
+                crit_str = f" [dim](crit {comp['crit']:.0f}°C)[/]" if comp["crit"] else ""
+                d_parts.append(f"Composite: {get_temp_bar(comp['temp'], min_val=25, max_val=85, width=8)}{crit_str}")
+            if s1 and s1["temp"] and s1["temp"] != (comp["temp"] if comp else None):
+                d_parts.append(f"Sensor 1: {get_temp_bar(s1['temp'], min_val=25, max_val=85, width=8)}")
+            details_str = "   ".join(d_parts) if d_parts else "Active"
+            misc_table.add_row("NVMe SSD", f"[bold]{drive['model']}[/]\n  {details_str}")
+    else:
+        misc_table.add_row("Storage", "[dim]No NVMe/drive sensors found[/]")
+
+    if fans:
+        fan_strs = []
+        for fan in fans:
+            rpm = fan["rpm"]
+            fan_bar = "█" * min(10, max(1, int(rpm / 500))) + "░" * max(0, 10 - int(rpm / 500))
+            fan_strs.append(f"[bold cyan]{fan['chip']} ({fan['label']}):[/] [green]{fan_bar}[/] [bold]{rpm} RPM[/]")
+        misc_table.add_row("Cooling Fans", "   ".join(fan_strs))
+    else:
+        misc_table.add_row("Cooling Fans", "[dim]ACPI Fan info not available (Motherboard controlled)[/]")
+
+    if battery:
+        ac_str = "[bold green]AC Connected[/]" if battery["ac_online"] else "[bold yellow]On Battery[/]"
+        p_str = f" ({battery['watts']:.1f} W)" if battery["watts"] > 0 else ""
+        cycle_str = f"  •  Health: [dim]{battery['cycles']} cycles[/]" if battery["cycles"] != "N/A" else ""
+        bat_color = "green" if battery["capacity"] > 40 else ("yellow" if battery["capacity"] > 15 else "red")
+        misc_table.add_row("Power & Battery", f"[{bat_color}]{battery['capacity']:.0f}%[/] ({battery['status']}{p_str})  •  {ac_str}{cycle_str}")
+
+    misc_panel = Panel(misc_table, title="[bold green]Storage, Cooling Fans & Power[/]", box=box.ROUNDED)
+
+    # 5. Top Heat-Generating Processes (hidden in compact mode)
+    proc_panel = None
+    if not compact:
+        proc_table = Table(box=box.SIMPLE, show_header=True, expand=True, padding=(0, 1))
+        proc_table.add_column("PID", style="dim", width=8)
+        proc_table.add_column("Command / Process Name", style="bold white")
+        proc_table.add_column("CPU Usage", justify="right", style="bold yellow", width=14)
+        proc_table.add_column("Memory", justify="right", style="dim", width=10)
+
+        if top_procs:
+            for p in top_procs:
+                proc_table.add_row(str(p["pid"]), p["name"], f"{p['cpu']:.1f} %", f"{p['mem']:.1f} %")
+        else:
+            proc_table.add_row("—", "No high CPU processes detected", "0.0 %", "0.0 %")
+
+        proc_panel = Panel(proc_table, title="[bold yellow]Thermal Drivers (Top Processes Consuming CPU)[/]", box=box.ROUNDED)
+
+    # 6. Keybindings Footer
+    footer = Text.from_markup(
+        "[bold cyan][Q][/] Quit   "
+        "[bold cyan][Space][/] Pause/Resume   "
+        "[bold cyan][R][/] Refresh   "
+        "[bold cyan][M][/] Compact/Full Mode   "
+        "[bold cyan][C][/] Reset Stats   "
+        "[bold cyan][+][/]/[bold cyan][-][/] Speed   "
+        "[dim]•  --help for options[/]"
+    )
+
+    # Combine into main dashboard layout
+    main_table = Table(box=None, show_header=False, expand=True, padding=(0, 0))
+    main_table.add_column("Body")
+    main_table.add_row(header_panel)
+    main_table.add_row(cpu_panel)
+    main_table.add_row(gpu_panel)
+    main_table.add_row(misc_panel)
+    if proc_panel:
+        main_table.add_row(proc_panel)
+    main_table.add_row(Panel(footer, box=box.HORIZONTALS, style="dim"))
+
+    return Panel(main_table, title="[bold white on blue] THERMALS MONITOR [/]", border_style="blue", box=box.DOUBLE)
+
+
+# ==============================================================================
+# Plain Text Fallback Formatter (For scripts, non-rich environments, or --plain)
+# ==============================================================================
+
+def print_plain_telemetry(data: Dict[str, Any]):
+    print("=" * 70)
+    print(f"THERMALS MONITOR - {data['device_model']} - {data['timestamp']}")
+    print(f"Status: {data['overall_status']} | Max Temp: {data['max_temp']:.1f}°C | Uptime: {data['uptime']}")
+    print("=" * 70)
+
+    cpu = data["cpu"]
+    print(f"[CPU] {cpu['model']}")
+    print(f"  Package Temp : {cpu['package_temp']:.1f}°C" if cpu["package_temp"] else "  Package Temp : N/A")
+    print(f"  Total Usage  : {cpu['total_usage']:.1f}%")
+    print(f"  Average Clock: {cpu['avg_freq']:.0f} MHz  (Gov: {cpu['governor']}, Throttling: {cpu['throttling']})")
+
+    if data["nvidia"]:
+        nv = data["nvidia"]
+        print(f"[GPU Discrete] {nv['name']}")
+        if nv.get("state") == "sleeping" or nv["temp"] is None:
+            print("  State: Sleeping / Inactive")
+        else:
+            print(f"  Temp: {nv['temp']:.1f}°C | Load: {nv['util']:.0f}% | VRAM: {nv['mem_used']:.0f}/{nv['mem_total']:.0f}MB | Power: {nv['power']:.1f}W")
+
+    if data["amdgpu"]:
+        amd = data["amdgpu"]
+        print(f"[GPU Integrated] {amd['name']}")
+        print(f"  Temp: {amd['temp']:.1f}°C | Power: {amd['power']:.1f}W | Clock: {amd['clock']:.0f}MHz")
+
+    if data["storage"]:
+        print("[Storage NVMe]")
+        for d in data["storage"]:
+            t_items = [f"{k}: {v['temp']:.1f}°C" for k, v in d["temps"].items()]
+            print(f"  {d['model']}: {', '.join(t_items)}")
+
+    if data["fans"]:
+        f_items = [f"{f['chip']}({f['label']}): {f['rpm']} RPM" for f in data["fans"]]
+        print(f"[Fans] {', '.join(f_items)}")
+
+    if data["battery"]:
+        b = data["battery"]
+        ac_txt = "AC Online" if b["ac_online"] else "Battery"
+        print(f"[Power] Battery: {b['capacity']:.0f}% ({b['status']}, {b['watts']:.1f}W) | {ac_txt} | Cycles: {b['cycles']}")
+
+    if data["top_processes"]:
+        print("[Top CPU Processes]")
+        for p in data["top_processes"]:
+            print(f"  PID {p['pid']:<7} {p['name']:<20} {p['cpu']:>5.1f}% CPU   {p['mem']:>4.1f}% MEM")
+    print("=" * 70)
+
+
+# ==============================================================================
+# Desktop Alerting & Logging
+# ==============================================================================
+
+class AlertManager:
+    def __init__(self, threshold: Optional[float]):
+        self.threshold = threshold
+        self.last_alert_time = 0.0
+
+    def check_and_notify(self, data: Dict[str, Any]):
+        if self.threshold is None:
+            return
+        max_temp = data.get("max_temp", 0.0)
+        now = time.time()
+        if max_temp >= self.threshold and (now - self.last_alert_time) > 30.0:
+            self.last_alert_time = now
+            # Terminal bell
+            sys.stdout.write("\a")
+            sys.stdout.flush()
+            # Desktop notification if available
+            if shutil.which("notify-send"):
+                try:
+                    subprocess.Popen([
+                        "notify-send",
+                        "-u", "critical",
+                        "-a", "thermals",
+                        "Thermal Warning",
+                        f"Laptop temperature reached {max_temp:.1f}°C! (Threshold: {self.threshold:.1f}°C)"
+                    ])
+                except Exception:
+                    pass
+
+
+def append_csv_log(filepath: str, data: Dict[str, Any]):
+    exists = os.path.exists(filepath)
+    try:
+        with open(filepath, "a", encoding="utf-8") as f:
+            if not exists:
+                f.write("timestamp,overall_status,cpu_package,nvidia_temp,amd_temp,max_storage_temp,fan_rpm,battery_pct\n")
+            cpu_pkg = data["cpu"]["package_temp"] or ""
+            nv_t = data["nvidia"]["temp"] if (data["nvidia"] and data["nvidia"].get("temp")) else ""
+            amd_t = data["amdgpu"]["temp"] if (data["amdgpu"] and data["amdgpu"].get("temp")) else ""
+            s_temps = [v["temp"] for d in data["storage"] for v in d["temps"].values() if v.get("temp")]
+            max_s = max(s_temps) if s_temps else ""
+            fan_rpm = data["fans"][0]["rpm"] if data["fans"] else ""
+            bat_pct = data["battery"]["capacity"] if data["battery"] else ""
+            f.write(f"{data['timestamp']},{data['overall_status']},{cpu_pkg},{nv_t},{amd_t},{max_s},{fan_rpm},{bat_pct}\n")
+    except Exception:
+        pass
+
+
+# ==============================================================================
+# Main Application Loop
+# ==============================================================================
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="thermals - High-performance Laptop Thermal & Hardware Monitor",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  thermals                # Launch interactive live monitoring dashboard
+  thermals -1             # Print single snapshot and exit
+  thermals -i 0.8         # Refresh every 0.8 seconds
+  thermals --compact      # Start in compact mode
+  thermals --json         # Dump thermal telemetry as JSON
+  thermals --alert 85     # Send desktop notification if temp >= 85°C
+  thermals --log temps.csv # Append readings to CSV log
+        """
+    )
+    parser.add_argument("-1", "--once", action="store_true", help="Print single thermal snapshot and exit")
+    parser.add_argument("-w", "--watch", action="store_true", help="Watch mode (default when running interactively)")
+    parser.add_argument("-c", "--compact", action="store_true", help="Compact view mode (minimal vertical footprint)")
+    parser.add_argument("-i", "--interval", type=float, default=1.5, help="Refresh interval in seconds (default: 1.5)")
+    parser.add_argument("--json", action="store_true", help="Output thermal telemetry in JSON format")
+    parser.add_argument("--plain", action="store_true", help="Output plain text without ANSI colors or formatting")
+    parser.add_argument("--alert", type=float, metavar="TEMP", help="Trigger desktop notification when temp reaches or exceeds TEMP °C")
+    parser.add_argument("--log", type=str, metavar="FILE", help="Continuously log thermal telemetry to a CSV file")
+
+    args = parser.parse_args()
+
+    collector = HardwareCollector()
+    alerter = AlertManager(args.alert)
+    tracker = ThermalTracker()
+
+    # If stdout is piped and --once is not explicitly given, default to snapshot mode
+    if not sys.stdout.isatty() and not args.watch and not args.log:
+        args.once = True
+
+    # JSON Snapshot Mode
+    if args.json:
+        import json
+        data = collector.collect_all()
+        alerter.check_and_notify(data)
+        if args.log:
+            append_csv_log(args.log, data)
+        print(json.dumps(data, indent=2))
+        return
+
+    # Once / Snapshot Mode
+    if args.once:
+        data = collector.collect_all()
+        nv_t = data["nvidia"]["temp"] if data["nvidia"] else None
+        tracker.update(data["cpu"]["package_temp"], nv_t)
+        alerter.check_and_notify(data)
+        if args.log:
+            append_csv_log(args.log, data)
+
+        if args.plain or not RICH_AVAILABLE:
+            print_plain_telemetry(data)
+        else:
+            console = Console()
+            panel = build_dashboard(data, tracker, paused=False, interval=args.interval, is_snapshot=True, compact=args.compact)
+            console.print(panel)
+        return
+
+    # Interactive Watch Mode
+    term = TerminalControl()
+    console = Console() if RICH_AVAILABLE and not args.plain else None
+
+    # Handle clean termination
+    def handle_signal(sig, frame):
+        term.restore()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    interval = max(0.2, min(30.0, args.interval))
+    paused = False
+    compact_mode = args.compact
+
+    term.enter_cbreak()
+
+    try:
+        if console and not args.plain:
+            # Full screen live dashboard
+            with Live(console=console, screen=True, auto_refresh=False) as live:
+                while True:
+                    if not paused:
+                        data = collector.collect_all()
+                        nv_t = data["nvidia"]["temp"] if data["nvidia"] else None
+                        tracker.update(data["cpu"]["package_temp"], nv_t)
+                        alerter.check_and_notify(data)
+                        if args.log:
+                            append_csv_log(args.log, data)
+                        dashboard = build_dashboard(data, tracker, paused=paused, interval=interval, is_snapshot=False, compact=compact_mode)
+                        live.update(dashboard, refresh=True)
+
+                    # Non-blocking input loop with sub-interval polling
+                    sleep_until = time.time() + interval
+                    while time.time() < sleep_until:
+                        ch = term.check_key()
+                        if ch in ('q', 'Q', '\x03', '\x04'):  # q, Q, Ctrl+C, Ctrl+D
+                            return
+                        elif ch == ' ':
+                            paused = not paused
+                            dashboard = build_dashboard(data, tracker, paused=paused, interval=interval, is_snapshot=False, compact=compact_mode)
+                            live.update(dashboard, refresh=True)
+                            break
+                        elif ch in ('r', 'R'):
+                            break
+                        elif ch in ('m', 'M'):
+                            compact_mode = not compact_mode
+                            dashboard = build_dashboard(data, tracker, paused=paused, interval=interval, is_snapshot=False, compact=compact_mode)
+                            live.update(dashboard, refresh=True)
+                            break
+                        elif ch in ('c', 'C'):
+                            tracker.reset()
+                            data = collector.collect_all()
+                            dashboard = build_dashboard(data, tracker, paused=paused, interval=interval, is_snapshot=False, compact=compact_mode)
+                            live.update(dashboard, refresh=True)
+                            break
+                        elif ch in ('+', '='):
+                            interval = max(0.3, interval - 0.2)
+                            dashboard = build_dashboard(data, tracker, paused=paused, interval=interval, is_snapshot=False, compact=compact_mode)
+                            live.update(dashboard, refresh=True)
+                        elif ch in ('-', '_'):
+                            interval = min(10.0, interval + 0.2)
+                            dashboard = build_dashboard(data, tracker, paused=paused, interval=interval, is_snapshot=False, compact=compact_mode)
+                            live.update(dashboard, refresh=True)
+                        time.sleep(0.05)
+        else:
+            # Plain terminal watch loop
+            while True:
+                data = collector.collect_all()
+                alerter.check_and_notify(data)
+                if args.log:
+                    append_csv_log(args.log, data)
+                os.system("clear")
+                print_plain_telemetry(data)
+                print("Press Ctrl+C to exit...")
+                time.sleep(interval)
+
+    finally:
+        term.restore()
+
+
+if __name__ == "__main__":
+    main()
