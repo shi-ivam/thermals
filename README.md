@@ -2,7 +2,7 @@
 
 A terminal dashboard that shows what your Linux laptop's hardware is doing right now: CPU and GPU temperatures, drive temperatures, fan speed, battery health and the processes using your CPU. It also includes a stress test, a tuning advisor, a sensor explorer and Prometheus export.
 
-Everything is read-only. `thermals` only reads sensors and never changes system settings — the tuning advisor prints the commands you can run yourself.
+Everything is read-only. `thermals` only reads sensors and never changes system settings - the tuning advisor prints the commands you can run yourself.
 
 ## Quick start
 
@@ -36,7 +36,7 @@ Status: HOT | Max Temp: 82.1°C | Uptime: 1h 58m
   Package Temp : 82.1°C
   Total Usage  : 35.4%
   Average Clock: 4182 MHz  (Gov: powersave, Throttling: False)
-  History      : Temp                        ▁  Load              ▁
+  History      : Temp                           Load
 [GPU Discrete] NVIDIA GeForce RTX 3050 6GB Laptop GPU
   Temp: 54.0°C | Load: 0% | VRAM: 1/6144MB | Power: 9.4W
 [GPU Integrated] AMD Radeon Graphics (iGPU)
@@ -52,7 +52,7 @@ Status: HOT | Max Temp: 82.1°C | Uptime: 1h 58m
 ======================================================================
 ```
 
-**Status levels** (based on the hottest sensor): `NORMAL` below warn − 15°C, `WARM` from warn − 15°C, `HOT` from warn (default 75°C), `CRITICAL` at crit (default 85°C). Change the thresholds with `--warn` and `--crit`.
+**Status levels** (based on the hottest sensor): `NORMAL` below warn - 15°C, `WARM` from warn - 15°C, `HOT` from warn (default 75°C), `CRITICAL` at crit (default 85°C). Change the thresholds with `--warn` and `--crit`.
 
 Sections for hardware you do not have (for example NVIDIA GPU or NVMe drives) simply do not appear.
 
@@ -176,7 +176,7 @@ Make sure `~/.local/bin` is on your `PATH`.
 - **Process tracking**: top CPU-consuming processes with CPU and memory usage.
 - **Thermal history sparklines**: rolling 120-sample trends for CPU/GPU temperature and load, shown in the dashboard and plain output.
 - **CPU stress test**: zero-dependency all-core stress mode (`--stress`) with live temperatures, clock, load, throttle events and a summary report.
-- **Tuning advisor**: read-only, ranked power/thermal recommendations with exact commands (governor, turbo/boost, energy-performance preference, platform profile, charge limit, fan PWM mode) — inspired by auto-cpufreq.
+- **Tuning advisor**: read-only, ranked power/thermal recommendations with exact commands (governor, turbo/boost, energy-performance preference, platform profile, charge limit, fan PWM mode) - inspired by auto-cpufreq.
 - **Full sensor explorer** (`--sensors`): every hwmon chip and channel, thermal zone and cooling device in one tool.
 - **Prometheus export** (`--prometheus`): metrics for node_exporter's textfile collector or any scraper.
 - **Configurable thresholds and units**: `--warn` / `--crit`, Celsius/Fahrenheit, optional config file.
@@ -201,8 +201,8 @@ Measured on an AMD Ryzen 5 8645HS laptop (12 threads, 2 NVMe drives, NVIDIA RTX 
 
 | Metric | Before | After |
 | --- | --- | --- |
-| Collector init | 101.8–110.5 ms | 18.7–19.7 ms |
-| Warm `collect_all` median | 93.5–96.5 ms | 79.8–80.2 ms |
+| Collector init | 101.8-110.5 ms | 18.7-19.7 ms |
+| Warm `collect_all` median | 93.5-96.5 ms | 79.8-80.2 ms |
 | Warm `collect_all` p95 | 111.3 ms | 89.6 ms |
 | `--benchmark` p95 budget | n/a | collect 114.5 ms / 120 ms, render 0.2 ms / 40 ms (PASS) |
 

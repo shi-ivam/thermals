@@ -65,7 +65,7 @@ HISTORY_LEN = 120            # samples kept per sparkline series
 BUDGET_COLLECT_P95_MS = 120.0
 BUDGET_RENDER_P95_MS = 40.0
 
-SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
+SPARK_BLOCKS = " .:-=+*#"
 SPARK_COLORS = ["dim", "cyan", "green", "yellow", "rgb(255,140,0)", "bold red"]
 
 
@@ -1208,10 +1208,10 @@ def get_temp_bar(temp: Optional[float], min_val: float = 30.0, max_val: float = 
                  width: int = 10, fahrenheit: bool = False,
                  warn: float = DEFAULT_WARN_TEMP, crit: float = DEFAULT_CRIT_TEMP) -> str:
     if temp is None:
-        return "—"
+        return "-"
     pct = max(0.0, min(1.0, (temp - min_val) / (max_val - min_val)))
     filled = int(round(pct * width))
-    bar = "█" * filled + "░" * (width - filled)
+    bar = "#" * filled + "." * (width - filled)
     color = get_temp_color(temp, warn, crit)
     shown = c_to_f(temp) if fahrenheit else temp
     return f"[{color}]{bar} {shown:5.1f}{temp_unit(fahrenheit)}[/]"
@@ -1220,7 +1220,7 @@ def get_temp_bar(temp: Optional[float], min_val: float = 30.0, max_val: float = 
 def get_usage_bar(pct: float, width: int = 8) -> str:
     clamped = max(0.0, min(100.0, pct))
     filled = int(round((clamped / 100.0) * width))
-    bar = "█" * filled + "░" * (width - filled)
+    bar = "#" * filled + "." * (width - filled)
     color = "green" if pct < 60 else ("yellow" if pct < 85 else "red")
     return f"[{color}]{bar}[/] {pct:4.1f}%"
 
@@ -1263,7 +1263,7 @@ def build_dashboard(
     # 1. Header Banner
     header_text = Text()
     header_text.append(escape(str(data['device_model'])), style="bold cyan")
-    header_text.append("  •  Thermal Status: ")
+    header_text.append("  |  Thermal Status: ")
     if data["overall_status"] == "NORMAL":
         header_text.append(" NORMAL ", style="bold white on dark_green")
     elif data["overall_status"] == "WARM":
@@ -1273,7 +1273,7 @@ def build_dashboard(
     else:
         header_text.append(" CRITICAL ", style="bold white on red")
 
-    header_text.append("  •  Peak: ")
+    header_text.append("  |  Peak: ")
     peak_disp = c_to_f(data['max_temp']) if fahrenheit else data['max_temp']
     if data["overall_status"] == "CRITICAL":
         peak_style = "bold red"
@@ -1283,7 +1283,7 @@ def build_dashboard(
         peak_style = "bold green"
     header_text.append(f"{peak_disp:.1f}{unit}\n", style=peak_style)
     header_text.append(f"Uptime: {data['uptime']}", style="dim")
-    header_text.append("  •  Mode: ")
+    header_text.append("  |  Mode: ")
     if stress:
         header_text.append("STRESS", style="bold white on red")
     elif is_snapshot:
@@ -1292,7 +1292,7 @@ def build_dashboard(
         header_text.append("PAUSED", style="bold yellow")
     else:
         header_text.append(f"LIVE ({interval:.1f}s)", style="bold green")
-    header_text.append(f"  •  Updated: {data['timestamp'].split()[1]}", style="dim")
+    header_text.append(f"  |  Updated: {data['timestamp'].split()[1]}", style="dim")
 
     header_panel = Panel(header_text, box=box.ROUNDED, style="blue")
 
@@ -1317,7 +1317,7 @@ def build_dashboard(
 
     freq_info = f"Avg Clock: [bold]{cpu['avg_freq']/1000.0:.2f} GHz[/]" if cpu["avg_freq"] > 0 else ""
     throttle_info = "[bold red]ACTIVE[/]" if cpu["throttling"] else "[green]Inactive[/]"
-    cpu_table.add_row("Load & Governor", f"{get_usage_bar(cpu['total_usage'], width=12)}  •  {freq_info}  •  Gov: [dim]{cpu['governor']}[/]  •  Throttling: {throttle_info}")
+    cpu_table.add_row("Load & Governor", f"{get_usage_bar(cpu['total_usage'], width=12)}  |  {freq_info}  |  Gov: [dim]{cpu['governor']}[/]  |  Throttling: {throttle_info}")
 
     if history:
         cpu_vals = history.values("cpu")
@@ -1328,7 +1328,7 @@ def build_dashboard(
             cpu_col = spark_color("cpu", cpu_vals, warn, crit)
             lo = min(cpu_vals)
             hi = max(cpu_vals)
-            trend = (f"[{cpu_col}]{cpu_sp}[/] [dim]({fmt_temp(lo, fahrenheit, 0)}–{fmt_temp(hi, fahrenheit, 0)})[/]"
+            trend = (f"[{cpu_col}]{cpu_sp}[/] [dim]({fmt_temp(lo, fahrenheit, 0)}-{fmt_temp(hi, fahrenheit, 0)})[/]"
                      f"  [dim]Load[/] [cyan]{load_sp}[/]")
             cpu_table.add_row("History", trend)
 
@@ -1366,7 +1366,7 @@ def build_dashboard(
             nv_thr = "[bold red]THERMAL SLOWDOWN[/]" if nvidia["throttling"] else "[green]None[/]"
             gpu_table.add_row(
                 "  Load & Memory",
-                f"Core: {get_usage_bar(nvidia['util'], width=8)}  •  VRAM: {nvidia['mem_used']:.0f}/{nvidia['mem_total']:.0f} MB ({vram_pct:.1f}%)  •  Power: [bold]{nvidia['power']:.1f} W[/]  •  Throttle: {nv_thr}"
+                f"Core: {get_usage_bar(nvidia['util'], width=8)}  |  VRAM: {nvidia['mem_used']:.0f}/{nvidia['mem_total']:.0f} MB ({vram_pct:.1f}%)  |  Power: [bold]{nvidia['power']:.1f} W[/]  |  Throttle: {nv_thr}"
             )
             if history:
                 gpu_vals = history.values("gpu")
@@ -1376,14 +1376,14 @@ def build_dashboard(
 
     if amdgpu:
         igpu_bar = get_temp_bar(amdgpu["temp"], width=12, fahrenheit=fahrenheit, warn=warn, crit=crit) if amdgpu["temp"] is not None else "N/A"
-        p_str = f"  •  Power: [bold]{amdgpu['power']:.1f} W[/]" if amdgpu["power"] else ""
-        c_str = f"  •  Clock: [dim]{amdgpu['clock']:.0f} MHz[/]" if amdgpu["clock"] else ""
+        p_str = f"  |  Power: [bold]{amdgpu['power']:.1f} W[/]" if amdgpu["power"] else ""
+        c_str = f"  |  Clock: [dim]{amdgpu['clock']:.0f} MHz[/]" if amdgpu["clock"] else ""
         gpu_table.add_row("Integrated iGPU", f"[bold]{escape(str(amdgpu['name']))}[/]")
         gpu_table.add_row("  Edge Temp & Power", f"{igpu_bar}{p_str}{c_str}")
         extra_temps = {k: v for k, v in (amdgpu.get("temps") or {}).items() if k != "edge"}
         if extra_temps:
             parts = [f"{k}: {fmt_temp(v, fahrenheit)}" for k, v in extra_temps.items()]
-            gpu_table.add_row("  Other Sensors", "  •  ".join(parts))
+            gpu_table.add_row("  Other Sensors", "  |  ".join(parts))
 
     if not nvidia and not amdgpu:
         gpu_table.add_row("Status", "[dim]No discrete or integrated GPU sensors detected[/]")
@@ -1414,7 +1414,7 @@ def build_dashboard(
         fan_strs = []
         for fan in fans:
             rpm = fan["rpm"]
-            fan_bar = "█" * min(10, max(1, int(rpm / 500))) + "░" * max(0, 10 - int(rpm / 500))
+            fan_bar = "#" * min(10, max(1, int(rpm / 500))) + "." * max(0, 10 - int(rpm / 500))
             pwm_str = f" [dim]({fan['pwm']:.0f}% PWM)[/]" if fan.get("pwm") is not None else ""
             fan_strs.append(f"[bold cyan]{escape(str(fan['chip']))} ({escape(str(fan['label']))}):[/] [green]{fan_bar}[/] [bold]{rpm} RPM[/]{pwm_str}")
         misc_table.add_row("Cooling Fans", "   ".join(fan_strs))
@@ -1431,9 +1431,9 @@ def build_dashboard(
             extras.append(f"health {battery['health']:.1f}%")
         if battery.get("charge_limit") is not None:
             extras.append(f"limit {battery['charge_limit']}%")
-        cycle_str = f"  •  [dim]{'  •  '.join(extras)}[/]" if extras else ""
+        cycle_str = f"  |  [dim]{'  |  '.join(extras)}[/]" if extras else ""
         bat_color = "green" if battery["capacity"] > 40 else ("yellow" if battery["capacity"] > 15 else "red")
-        misc_table.add_row("Power & Battery", f"[{bat_color}]{battery['capacity']:.0f}%[/] ({battery['status']}{p_str})  •  {ac_str}{cycle_str}")
+        misc_table.add_row("Power & Battery", f"[{bat_color}]{battery['capacity']:.0f}%[/] ({battery['status']}{p_str})  |  {ac_str}{cycle_str}")
 
     if system:
         sys_parts = [f"Profile: [dim]{system.get('platform_profile') or 'N/A'}[/]"]
@@ -1442,7 +1442,7 @@ def build_dashboard(
         if system.get("boost_enabled") is not None:
             sys_parts.append(f"Boost: [dim]{'on' if system['boost_enabled'] else 'off'}[/]")
         sys_parts.append(f"Driver: [dim]{system.get('driver', 'N/A')}[/]")
-        misc_table.add_row("Power Tuning", "  •  ".join(sys_parts))
+        misc_table.add_row("Power Tuning", "  |  ".join(sys_parts))
 
     if advice:
         top = advice[0]
@@ -1464,7 +1464,7 @@ def build_dashboard(
             for p in top_procs:
                 proc_table.add_row(str(p["pid"]), escape(str(p["name"])), f"{p['cpu']:.1f} %", f"{p['mem']:.1f} %")
         else:
-            proc_table.add_row("—", "No high CPU processes detected", "0.0 %", "0.0 %")
+            proc_table.add_row("-", "No high CPU processes detected", "0.0 %", "0.0 %")
 
         proc_panel = Panel(proc_table, title="[bold yellow]Thermal Drivers (Top Processes Consuming CPU)[/]", box=box.ROUNDED)
 
@@ -1477,7 +1477,7 @@ def build_dashboard(
         "[bold cyan][C][/] Reset Stats   "
         "[bold cyan][S][/] Stress Test   "
         "[bold cyan][+][/]/[bold cyan][-][/] Speed   "
-        "[dim]•  --help for options[/]"
+        "[dim]|  --help for options[/]"
     )
 
     # Combine into main dashboard layout
